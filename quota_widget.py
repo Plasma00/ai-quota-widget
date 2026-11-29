@@ -2106,9 +2106,11 @@ class Widget:
                 c.create_text(label_x, cy, text=self._ellipsis(row["label"], self.f_label, bar_x - label_x - S(8)),
                               anchor="w", font=self.f_label, fill=T["muted"])
                 bh = S(6)
-                c.create_line(bar_x + bh / 2, cy, bar_x + bar_w - bh / 2, cy, width=bh, capstyle="round", fill=T["track"])
+                track = "#d4d4d4" if self.cfg.get("light") else "#3d3d3d"  # 底色加深，已用掉的部分才看得出来
+                c.create_line(bar_x + bh / 2, cy, bar_x + bar_w - bh / 2, cy, width=bh, capstyle="round", fill=track)
                 if rem is not None and rem > 0:
-                    fx = bar_x + bh / 2 + (bar_w - bh) * rem / 100.0
+                    # 圆头会多出半个线宽：按「含圆头的总长度 = 进度条宽度 × 百分比」来画，看起来才准确
+                    fx = max(bar_x + bh / 2, bar_x + bar_w * rem / 100.0 - bh / 2)
                     c.create_line(bar_x + bh / 2, cy, fx, cy, width=bh, capstyle="round", fill=status_color(rem))
                 pct = "—" if rem is None else "%d%%" % int(round(rem))
                 c.create_text(pct_r, cy, text=pct, anchor="e", font=self.f_pct, fill=T["text"])
