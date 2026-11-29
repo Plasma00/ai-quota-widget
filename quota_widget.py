@@ -2228,8 +2228,9 @@ class Widget:
         def box(rc):
             return [c0 - rc - rw / 2, c0 - rc - rw / 2, c0 + rc + rw / 2, c0 + rc + rw / 2]
 
+        track = _rgb("#d4d4d4" if self.cfg.get("light") else "#3d3d3d")  # 比普通模式深一点，已用掉的部分才看得出来
         for j in range(n):
-            d.ellipse(box(radii[j]), outline=_rgb(T["track"]), width=int(rw))
+            d.ellipse(box(radii[j]), outline=track, width=int(rw))
         for j, rem in enumerate(rings[:2]):
             if rem <= 0:
                 continue
@@ -2238,8 +2239,14 @@ class Widget:
             if ext >= 359.5:
                 d.ellipse(box(rc), outline=col, width=int(rw))
                 continue
-            d.arc(box(rc), start=-90, end=-90 + ext, fill=col, width=int(rw))
-            for ang in (-90, -90 + ext):  # 圆头端点
+            # 圆头会让弧线两端各多出半个线宽：把弧线两端各收回这么多，看起来的长度才和百分比一致
+            cap = math.degrees((rw / 2) / rc)
+            a0, a1 = -90 + cap, -90 + ext - cap
+            if a1 > a0:
+                d.arc(box(rc), start=a0, end=a1, fill=col, width=int(rw))
+            else:
+                a0 = a1 = -90 + ext / 2
+            for ang in (a0, a1):  # 圆头端点
                 a = math.radians(ang)
                 px, py = c0 + rc * math.cos(a), c0 + rc * math.sin(a)
                 d.ellipse([px - rw / 2, py - rw / 2, px + rw / 2, py + rw / 2], fill=col)
