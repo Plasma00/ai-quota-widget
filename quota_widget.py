@@ -43,13 +43,14 @@ import webbrowser
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 CFG_VERSION = 3
 IS_WIN = sys.platform.startswith("win")
 IS_MAC = sys.platform == "darwin"
 HOME = Path.home()
 CONFIG_PATH = HOME / ".ai_quota_widget.json"
 CACHE_PATH = HOME / ".ai_quota_widget_cache.json"
+LOG_PATH = HOME / ".ai_quota_widget.log"
 GOOGLE_CREDS_PATH = HOME / ".ai_quota_widget_google.json"
 LOCK_PORT = 47653  # 防止重复启动
 
@@ -114,8 +115,13 @@ def load_config():
     user = load_json_file(CONFIG_PATH, {})
     if isinstance(user, dict):
         for k, v in user.items():
-            if k == "providers" and isinstance(v, dict):
-                cfg["providers"].update(v)
+            if k == "providers":
+                if isinstance(v, dict):
+                    cfg["providers"].update(v)
+            elif k in DEFAULT_CONFIG and DEFAULT_CONFIG[k] is not None and v is not None and \
+                    not isinstance(v, type(DEFAULT_CONFIG[k])) and \
+                    not (isinstance(DEFAULT_CONFIG[k], (int, float)) and isinstance(v, (int, float))):
+                continue  # 类型不对的设置（文件被改坏了）直接忽略，用默认值
             else:
                 cfg[k] = v
         if int(user.get("cfg_version") or 1) < CFG_VERSION:
@@ -1899,6 +1905,7 @@ class Widget:
                 pass
 
         self.root = root = tk.Tk()
+        root.report_callback_exception = self._report_callback_exception
         root.withdraw()
         root.title("AI 额度")
         self.scale = 1.0 if IS_MAC else max(1.0, root.winfo_fpixels("1i") / 96.0)
@@ -2462,13 +2469,39 @@ class Widget:
             pass
         self.refresh(force=True)
 
+    def listen_for_show(self, lock):
+        def serve():
+            while True:
+                try:
+                    conn, _ = lock.accept()
+                    with conn:
+                        if conn.recv(16).startswith(b"show"):
+                            self.q.put(("show", None, None))
+                except OSError:
+                    return
+
+        threading.Thread(target=serve, daemon=True).start()
+
+    def _report_callback_exception(self, exc, val, tb):
+        import traceback
+        text = "".join(traceback.format_exception(exc, val, tb))
+        log_error(text)
+        if not getattr(self, "_error_shown", False):  # 只弹一次，避免刷屏
+            self._error_shown = True
+            from tkinter import messagebox
+            messagebox.showerror("AI 额度 出错", "请把这段内容截图发给我：\n\n%s\n（也已保存到 %s）" % (text[-1500:], LOG_PATH))
+
     def _poll_queue(self):
         changed = False
         try:
             while True:
                 kind, key, res = self.q.get_nowait()
                 changed = True
-                if kind == "done":
+                if kind == "show":
+                    self._reset_pos()
+                    self.root.deiconify()
+                    self.root.lift()
+                elif kind == "done":
                     self.busy = False
                     self.last_refresh = time.time()
                 elif kind == "glogin":
@@ -2686,6 +2719,27 @@ def print_once():
     print()
 
 
+def log_error(text):
+    try:
+        with open(LOG_PATH, "a", encoding="utf-8") as f:
+            f.write("[%s] v%s %s\n%s\n" % (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), VERSION, sys.platform, text))
+    except OSError:
+        pass
+
+
+def show_error_box(title, text):
+    """用 pythonw/pyw 启动时没有控制台，错误只能弹窗显示。"""
+    try:
+        import tkinter as tk
+        from tkinter import messagebox
+        r = tk.Tk()
+        r.withdraw()
+        messagebox.showerror(title, text)
+        r.destroy()
+    except Exception:
+        pass
+
+
 def main():
     args = sys.argv[1:]
     if "--version" in args:
@@ -2723,8 +2777,17 @@ def main():
         lock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
             lock.bind(("127.0.0.1", LOCK_PORT))
+            lock.listen(4)
         except OSError:
-            print("小组件已经在运行了。")
+            lock.close()
+            # 已经有一个在运行：让它回到屏幕右上角并显示出来（它可能跑到屏幕外或被挡住了）
+            try:
+                with socket.create_connection(("127.0.0.1", LOCK_PORT), timeout=3) as c:
+                    c.sendall(b"show")
+                print("小组件已经在运行，已把它移回屏幕右上角。")
+            except OSError:
+                show_error_box("AI 额度", "小组件好像已经在运行，但联系不上它。\n"
+                                         "请在任务管理器里结束 pythonw.exe / pyw.exe 后重新打开。")
             return
     try:
         import tkinter  # noqa: F401
@@ -2732,11 +2795,18 @@ def main():
         print("缺少 tkinter。macOS Homebrew 用户请运行：brew install python-tk；"
               "Linux 请安装 python3-tk；Windows 请用 python.org 的安装包（默认带 tkinter）。")
         sys.exit(1)
-    w = Widget(demo=demo)
     try:
+        w = Widget(demo=demo)
+        if lock:
+            w.listen_for_show(lock)
         w.run()
     except KeyboardInterrupt:
         pass
+    except Exception:
+        import traceback
+        tb = traceback.format_exc()
+        log_error(tb)
+        show_error_box("AI 额度 启动失败", "出错了，请把这段内容截图发给我：\n\n%s\n（也已保存到 %s）" % (tb[-1500:], LOG_PATH))
     finally:
         if lock:
             lock.close()
