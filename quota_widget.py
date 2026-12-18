@@ -43,7 +43,7 @@ import webbrowser
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-VERSION = "1.3.0"
+VERSION = "1.3.1"
 CFG_VERSION = 3
 IS_WIN = sys.platform.startswith("win")
 IS_MAC = sys.platform == "darwin"
@@ -324,9 +324,53 @@ def retry_after_seconds(headers, default=300):
 _claude_keychain = {"cred": None}
 
 
+def claude_cred_path():
+    return Path(os.environ.get("CLAUDE_CONFIG_DIR") or (HOME / ".claude")) / ".credentials.json"
+
+
+def claude_cred_problem():
+    """读不到登录令牌时，说清楚是哪种情况。"""
+    p = claude_cred_path()
+    if not p.exists():
+        if IS_MAC:
+            return "钥匙串里没有 Claude Code 的登录信息（可能已退出登录）"
+        return "没找到 Claude Code 的登录文件（%s），可能已退出登录或从没登录过" % p
+    try:
+        d = json.loads(p.read_text(encoding="utf-8-sig") or "{}")
+    except (OSError, ValueError) as e:
+        return "Claude Code 的登录文件读不了（%s）" % e.__class__.__name__
+    o = d.get("claudeAiOauth") if isinstance(d, dict) else None
+    if not isinstance(o, dict) or not o.get("accessToken"):
+        return "Claude Code 已退出登录（登录文件里没有令牌，常见于令牌续期失败后被清掉）"
+    return "Claude Code 登录信息不完整"
+
+
+def open_claude_login():
+    """在一个新的终端窗口里打开 claude；没登录时它会直接进入登录流程。返回 (成功?, 说明)。"""
+    exe = find_claude_cli()
+    if not exe:
+        return False, "没找到 claude 命令：请先安装 Claude Code（https://claude.com/claude-code）"
+    try:
+        if IS_WIN:
+            subprocess.Popen(["cmd.exe", "/k", exe], cwd=str(HOME), creationflags=0x00000010)  # CREATE_NEW_CONSOLE
+        elif IS_MAC:
+            script = 'tell application "Terminal"\nactivate\ndo script "%s"\nend tell' % \
+                     exe.replace("\\", "\\\\").replace('"', '\\"')
+            subprocess.Popen(["osascript", "-e", script])
+        else:
+            for term in (["x-terminal-emulator", "-e"], ["gnome-terminal", "--"], ["konsole", "-e"], ["xterm", "-e"]):
+                if shutil.which(term[0]):
+                    subprocess.Popen(term + [exe], cwd=str(HOME))
+                    break
+            else:
+                return False, "没找到终端程序：请自己打开终端运行 claude 并登录"
+    except OSError as e:
+        return False, "打不开终端（%s）：请自己打开终端运行 claude 并登录" % e
+    return True, ""
+
+
 def load_claude_credentials(force=False):
-    cfg_dir = Path(os.environ.get("CLAUDE_CONFIG_DIR") or (HOME / ".claude"))
-    d = load_json_file(cfg_dir / ".credentials.json", None)
+    d = load_json_file(claude_cred_path(), None)
     if isinstance(d, dict):
         o = d.get("claudeAiOauth")
         if isinstance(o, dict) and o.get("accessToken"):
@@ -406,13 +450,15 @@ def renew_claude_login():
         return True, ""
     tail = (err or out).strip().splitlines()
     detail = ("（%s）" % tail[-1][:80]) if tail else ""
-    return False, "续期失败：请在终端运行 claude，再输入 /login 重新登录" + detail
+    if not o:
+        return False, "续期失败，Claude Code 已退出登录" + detail
+    return False, "续期失败，需要重新登录 Claude Code" + detail
 
 
 def fetch_claude(cfg):
     o = load_claude_credentials()
     if not o:
-        raise ProviderError("没找到 Claude Code 登录信息：先在终端运行 claude 并登录")
+        raise ProviderError(claude_cred_problem(), action="login_claude")
     if claude_expired(o):
         o = load_claude_credentials(force=True) or o
         if claude_expired(o):
@@ -429,7 +475,7 @@ def fetch_claude(cfg):
         raise ProviderError("查询太频繁，稍后自动重试", retry_after=retry_after_seconds(hdr), transient=True)
     if st == 401:
         _claude_keychain["cred"] = None
-        raise ProviderError("令牌无效：请在 Claude Code 里重新 /login", transient=True)
+        raise ProviderError("令牌无效：需要重新登录 Claude Code", transient=True, action="login_claude")
     if st == 403:
         if "user:profile" in json.dumps(data, ensure_ascii=False):
             raise ProviderError("当前令牌没有查额度的权限（setup-token 不行），请用 claude /login 登录")
@@ -2118,7 +2164,8 @@ class Widget:
                 if rem is not None and rem > 0:
                     # 圆头会多出半个线宽：按「含圆头的总长度 = 进度条宽度 × 百分比」来画，看起来才准确
                     fx = max(bar_x + bh / 2, bar_x + bar_w * rem / 100.0 - bh / 2)
-                    c.create_line(bar_x + bh / 2, cy, fx, cy, width=bh, capstyle="round", fill=status_color(rem))
+                    c.create_line(bar_x + bh / 2, cy, fx, cy, width=bh, capstyle="round",
+                                  fill=self._bar_color(rem, res.get("stale") and res.get("error")))
                 pct = "—" if rem is None else "%d%%" % int(round(rem))
                 c.create_text(pct_r, cy, text=pct, anchor="e", font=self.f_pct, fill=T["text"])
                 c.create_text(reset_r, cy, text=reset_txt, anchor="e", font=self.f_small, fill=T["muted"])
@@ -2131,19 +2178,21 @@ class Widget:
                     c.create_text(label_x, y + S(8), text=line, anchor="w", font=self.f_small, fill=T["muted"])
                     y += S(17)
             action = res.get("action")
-            if action in ("renew_claude", "google_login"):
+            if action in ("renew_claude", "google_login", "login_claude"):
                 y += S(2)
                 busy = (self.renewing and "正在让 Claude Code 续期…（约 10–30 秒）") if action == "renew_claude" else \
-                       (self.signing_in and "请在打开的浏览器里登录 Google…")
+                       (self._claude_login_waiting() and "已打开 Claude Code：在弹出的窗口里登录，完成后自动更新") \
+                       if action == "login_claude" else (self.signing_in and "请在打开的浏览器里登录 Google…")
                 if busy:
                     c.create_text(label_x, y + S(8), text=busy, anchor="w", font=self.f_small, fill=T["text"])
                 else:
-                    link = "点此自动续期 ›" if action == "renew_claude" else "登录 Google 后不用开 Antigravity 也能看 ›"
+                    link = {"renew_claude": "点此自动续期 ›", "login_claude": "点此打开 Claude Code 登录 ›"}.get(
+                        action, "登录 Google 后不用开 Antigravity 也能看 ›")
                     lw = self.f_small.measure(link)
                     bx1, by1, bx2, by2 = label_x - S(6), y - S(2), label_x + lw + S(6), y + S(18)
                     self._round_rect(bx1, by1, bx2, by2, S(6), fill=T["badge"], outline=T["border"])
                     c.create_text(label_x, y + S(8), text=link, anchor="w", font=self.f_small, fill=T["text"])
-                    self.hits["renew" if action == "renew_claude" else "glogin"] = (bx1, by1, bx2, by2)
+                    self.hits[{"renew_claude": "renew", "login_claude": "clogin"}.get(action, "glogin")] = (bx1, by1, bx2, by2)
                 y += S(22)
             y += S(8)
 
@@ -2172,6 +2221,11 @@ class Widget:
         if reset and reset <= now:
             return 100.0
         return rem
+
+    def _bar_color(self, rem, dim=False):
+        if dim:
+            return "#9a9a9a" if self.cfg.get("light") else "#6b6b6b"
+        return status_color(rem)
 
     def _rings_for(self, res, now):
         """返回 [外圈(5小时), 内圈(本周)] 的剩余百分比；同类有多行时取最低的那个。"""
@@ -2220,7 +2274,7 @@ class Widget:
                 cache[key] = None
         return cache[key]
 
-    def _render_cell_pil(self, key, rings, has_data, warn, D):
+    def _render_cell_pil(self, key, rings, has_data, warn, D, dim=False):
         """用 Pillow 以 4 倍尺寸绘制再缩小，得到平滑（抗锯齿）的圆环和图标。"""
         import math
         from PIL import Image, ImageDraw
@@ -2243,7 +2297,7 @@ class Widget:
         for j, rem in enumerate(rings[:2]):
             if rem <= 0:
                 continue
-            rc, col = radii[j], _rgb(status_color(rem))
+            rc, col = radii[j], _rgb(self._bar_color(rem, dim))
             ext = 360.0 * rem / 100.0
             if ext >= 359.5:
                 d.ellipse(box(rc), outline=col, width=int(rw))
@@ -2318,13 +2372,14 @@ class Widget:
             cx, cy = x0 + D / 2, pad + D / 2
             rings = self._rings_for(res, now)
             has_data = bool(rings)
-            warn = bool(res.get("action") or (res.get("error") and not has_data))
+            warn = bool(res.get("action") or res.get("error"))
+            dim = bool(res.get("stale") and res.get("error"))  # 查询失败、显示的是旧数据：圆环变灰，免得误以为是最新的
             self.cells.append((x0, x0 + D, key))
             if use_pil:
-                ck = (key, tuple(int(round(r)) for r in rings), has_data, warn, self.cfg.get("light"), D)
+                ck = (key, tuple(int(round(r)) for r in rings), has_data, warn, dim, self.cfg.get("light"), D)
                 if ck not in imgs:
                     try:
-                        imgs[ck] = ImageTk.PhotoImage(self._render_cell_pil(key, rings, has_data, warn, D))
+                        imgs[ck] = ImageTk.PhotoImage(self._render_cell_pil(key, rings, has_data, warn, D, dim))
                     except Exception as e:
                         dbg("pil render failed: %s" % e)
                         use_pil = False
@@ -2343,7 +2398,7 @@ class Widget:
                 rr = radii[j]
                 if rem > 0:
                     c.create_arc(cx - rr, cy - rr, cx + rr, cy + rr, start=90, extent=-min(359.9, 360 * rem / 100.0),
-                                 style="arc", outline=status_color(rem), width=rw)
+                                 style="arc", outline=self._bar_color(rem, dim), width=rw)
             inner = (radii[1] if len(rings) != 1 else radii[0]) - rw / 2 - S(3)
             c.create_oval(cx - inner, cy - inner, cx + inner, cy + inner, fill=T["badge"], outline="")
             self._draw_glyph(key, cx, cy, inner, T["accent"][key] if has_data else T["muted"])
@@ -2385,6 +2440,9 @@ class Widget:
             lines.append("→ 点击图标：自动续期")
         elif res.get("action") == "google_login":
             lines.append("→ 点击图标：登录 Google")
+        elif res.get("action") == "login_claude":
+            lines.append("→ 已打开 Claude Code：在弹出的窗口里登录" if self._claude_login_waiting()
+                         else "→ 点击图标：打开 Claude Code 登录")
         if len(lines) == 1:
             lines.append("查询中…")
         return "\n".join(lines)
@@ -2449,6 +2507,14 @@ class Widget:
             self.q.put(("renewed", "claude", (ok, msg)))
 
         threading.Thread(target=work, daemon=True).start()
+
+    def _claude_login_waiting(self):
+        return time.time() < getattr(self, "fast_until", 0)
+
+    def login_claude(self):
+        if self.demo:
+            return
+        threading.Thread(target=lambda: self.q.put(("clogin", "claude", open_claude_login())), daemon=True).start()
 
     def google_login(self):
         if self.signing_in or self.demo:
@@ -2521,6 +2587,14 @@ class Widget:
                         self.root.after(100, lambda: self.refresh(force=True))
                     else:
                         r = dict(self.engine.results.get("claude") or {})
+                        r["error"], r["action"] = msg, "login_claude"
+                        self.engine.results["claude"] = r
+                elif kind == "clogin":
+                    ok, msg = res
+                    r = dict(self.engine.results.get("claude") or {})
+                    if ok:
+                        self.fast_until = time.time() + 900
+                    else:
                         r["error"], r["action"] = msg, None
                         self.engine.results["claude"] = r
         except queue.Empty:
@@ -2534,6 +2608,8 @@ class Widget:
         if time.time() - self.started < 300 and any(
                 (r or {}).get("error") and not (r or {}).get("action") for r in self.engine.results.values()):
             interval = 30  # 刚开机时网络可能还没好：前 5 分钟出错就 30 秒重试一次
+        if time.time() < getattr(self, "fast_until", 0) and (self.engine.results.get("claude") or {}).get("action"):
+            interval = 15  # 刚打开 Claude Code 登录：登录完成后尽快显示
         if not self.busy and time.time() - self.last_refresh >= interval:
             self.refresh()
         elif int(time.time()) % 20 == 0:
@@ -2547,7 +2623,7 @@ class Widget:
 
     def _on_press(self, e):
         self.press_at = (e.x_root, e.y_root)
-        if any(self._hit(k, e) for k in ("close", "refresh", "renew", "glogin")):
+        if any(self._hit(k, e) for k in ("close", "refresh", "renew", "glogin", "clogin")):
             self.drag = None
             return
         self.drag = (e.x_root - self.root.winfo_x(), e.y_root - self.root.winfo_y())
@@ -2566,6 +2642,8 @@ class Widget:
                 self.renew_claude()
             elif action == "google_login":
                 self.google_login()
+            elif action == "login_claude":
+                self.login_claude()
             return
         if self.drag is None:
             if self._hit("close", e):
@@ -2576,6 +2654,8 @@ class Widget:
                 self.renew_claude()
             elif self._hit("glogin", e):
                 self.google_login()
+            elif self._hit("clogin", e):
+                self.login_claude()
             return
         self.drag = None
         self.cfg["x"], self.cfg["y"] = self.root.winfo_x(), self.root.winfo_y()
@@ -2599,7 +2679,7 @@ class Widget:
                 hit = ident
                 break
         self._set_hover(hit)
-        cursor = "hand2" if any(self._hit(k, e) for k in ("close", "refresh", "renew", "glogin")) else ""
+        cursor = "hand2" if any(self._hit(k, e) for k in ("close", "refresh", "renew", "glogin", "clogin")) else ""
         self.canvas.config(cursor=cursor)
 
     def _set_hover(self, ident):
@@ -2758,6 +2838,9 @@ def main():
             print("---- 诊断信息 ----")
             print("系统: %s  Python: %s" % (sys.platform, sys.version.split()[0]))
             print("claude 命令: %s" % (find_claude_cli() or "未找到"))
+            co = load_claude_credentials()
+            print("Claude 登录: %s" % (("有令牌，%s" % ("已过期" if claude_expired(co) else "未过期")) if co
+                                       else claude_cred_problem()))
             cid, secs = ag_discover_client(load_config())
             print("Antigravity 登录配置: %s" % ("找到 %d 个候选" % len(secs) if secs else "未找到"))
             try:
