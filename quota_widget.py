@@ -13,6 +13,8 @@ AI 额度小组件
 数据来源（均为各工具自己在用的非公开接口，以后可能变动）：
   Claude      ~/.claude/.credentials.json（macOS 为钥匙串 "Claude Code-credentials"）里的登录令牌
               -> GET https://api.anthropic.com/api/oauth/usage
+              读不到令牌时（例如新版 Claude Code 把登录信息加密保存），改为让 Claude Code 自己发一条
+              最短请求（claude -p … --output-format stream-json），读它输出的 rate_limit_event
   Codex       ~/.codex/auth.json 里的登录令牌 -> GET https://chatgpt.com/backend-api/wham/usage
               失败时退回读取 ~/.codex/sessions 下最近一次会话记录里的 rate_limits
   Antigravity 正在运行的 Antigravity 本地 language server（127.0.0.1）
@@ -43,7 +45,7 @@ import webbrowser
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-VERSION = "1.3.1"
+VERSION = "1.4.0"
 CFG_VERSION = 3
 IS_WIN = sys.platform.startswith("win")
 IS_MAC = sys.platform == "darwin"
@@ -62,7 +64,8 @@ DEFAULT_CONFIG = {
     "mini": False,  # 极简模式：只显示每个 AI 的图标和额度圆环
     "light": False,
     "opacity": 1.0,
-    "claude_auto_renew": True,  # Claude 令牌过期时自动跑一次 Claude Code 让它自己续期（会用掉极少量额度）
+    "claude_auto_renew": True,  # 读不到可用的 Claude 令牌时，让 Claude Code 自己发一条最短请求来查额度（会用掉极少量额度）
+    "claude_cli_minutes": 10,  # 由 Claude Code 代查时，多少分钟查一次
     "antigravity_client_id": "",  # 一般不用填：默认从本机安装的 Antigravity 里读取
     "antigravity_client_secret": "",
     "refresh_seconds": 120,
@@ -428,41 +431,145 @@ def find_claude_cli():
     return None
 
 
-def renew_claude_login():
-    """让 Claude Code 自己续期登录令牌：用它发一条最短的请求（Haiku，不加载 MCP/hooks，不保存会话）。
-    续期由 Claude Code 按它自己的方式（带写锁）完成，本程序不直接碰令牌。返回 (成功?, 说明)。"""
+_claude_cli = {"at": 0.0, "data": None, "lock": threading.Lock()}
+CLAUDE_CLI_WINDOWS = (
+    ("five_hour", "5小时", False),
+    ("seven_day", "本周", False),
+    ("seven_day_sonnet", "Sonnet 本周", True),
+    ("seven_day_opus", "Opus 本周", True),
+)
+
+
+def claude_auth_status(exe):
+    """claude auth status --json：不联网、不花额度，只看 Claude Code 自己认为有没有登录。失败返回 None。"""
+    code, out, _ = run_cmd([exe, "auth", "status", "--json"], timeout=30, cwd=tempfile.gettempdir())
+    try:
+        d = json.loads(out[out.index("{"):]) if code == 0 and "{" in out else None
+    except ValueError:
+        d = None
+    return d if isinstance(d, dict) else None
+
+
+def parse_claude_rate_event(info):
+    """解析 Claude Code 的 rate_limit_event（utilization 是 0–1 的比例）。"""
+    wins = info.get("unifiedWindows") if isinstance(info, dict) else None
+    if not isinstance(wins, dict) or not wins:
+        wins = {}
+        if isinstance(info, dict) and info.get("rateLimitType") and info.get("utilization") is not None:
+            wins[info["rateLimitType"]] = {"utilization": info["utilization"], "resetsAt": info.get("resetsAt")}
+    rows = []
+    for key, label, minor in CLAUDE_CLI_WINDOWS:
+        w = wins.get(key)
+        if not isinstance(w, dict) or w.get("utilization") is None:
+            continue
+        try:
+            u = float(w["utilization"])
+        except (TypeError, ValueError):
+            continue
+        used = u * 100.0 if u <= 1.5 else u
+        row = mkrow(label, max(0.0, 100.0 - used), parse_time(w.get("resetsAt")), minor)
+        row["extra"] = minor
+        rows.append(row)
+    return rows
+
+
+def claude_query_via_cli(cfg):
+    """让 Claude Code 自己发一条最短的请求（Haiku、极短提示词、不带工具/MCP/hooks、不保存会话），
+    从它输出的 rate_limit_event 里读额度。不管 Claude Code 把登录信息存在哪里、怎么加密都能用，
+    顺便也让它自己续期令牌。每次约用掉 1–2 千个 Haiku token。"""
     exe = find_claude_cli()
     if not exe:
-        return False, "没找到 claude 命令：请手动打开一次 Claude Code"
+        raise ProviderError(claude_cred_problem() + "；也没找到 claude 命令")
+    st = claude_auth_status(exe)
+    if st is not None and st.get("loggedIn") is False:
+        raise ProviderError("Claude Code 没有登录", action="login_claude")
     work = Path(tempfile.gettempdir()) / "ai-quota-widget-claude"
     try:
         work.mkdir(parents=True, exist_ok=True)
         settings = work / "settings.json"
         settings.write_text('{"disableAllHooks": true}', encoding="utf-8")
     except OSError as e:
-        return False, "续期失败：%s" % e
-    args = [exe, "-p", "Reply with just OK", "--model", "haiku", "--strict-mcp-config",
-            "--no-session-persistence", "--settings", str(settings)]
+        raise ProviderError("没法准备临时目录：%s" % e, transient=True)
+    args = [exe, "-p", "Reply with just OK", "--model", "haiku", "--output-format", "stream-json", "--verbose",
+            "--no-session-persistence", "--strict-mcp-config", "--settings", str(settings),
+            "--system-prompt", "Reply with just OK.", "--tools", ""]
     code, out, err = run_cmd(args, timeout=180, cwd=str(work))
-    dbg("claude renew exit=%s out=%r err=%r" % (code, out[-200:], err[-300:]))
-    o = load_claude_credentials(force=True)
-    if o and not claude_expired(o):
+    info, result = None, None
+    for line in out.splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            o = json.loads(line)
+        except ValueError:
+            continue
+        if o.get("type") == "rate_limit_event" and isinstance(o.get("rate_limit_info"), dict):
+            info = o["rate_limit_info"]
+        elif o.get("type") == "result":
+            result = o
+    dbg("claude cli exit=%s info=%s result_err=%s err=%r" % (
+        code, json.dumps(info)[:400] if info else None, (result or {}).get("is_error"), err[-300:]))
+    rows = parse_claude_rate_event(info) if info else []
+    if rows:
+        plan = ""
+        if st:
+            plan = str(st.get("subscriptionType") or st.get("subscription") or "").capitalize()
+        return {"plan": plan, "rows": rows}
+    low = " ".join([str((result or {}).get("result") or ""), err]).lower()
+    if "/login" in low or "not logged in" in low or "invalid api key" in low or ("oauth" in low and "expired" in low):
+        raise ProviderError("Claude Code 需要重新登录", action="login_claude")
+    tail = [x for x in (err or "").strip().splitlines() if x.strip()]
+    raise ProviderError("Claude Code 没返回额度信息" + (("（%s）" % tail[-1][:80]) if tail else ""), transient=True)
+
+
+def claude_cli_cached(cfg, force=False):
+    """按间隔节流的 claude_query_via_cli。"""
+    every = max(3, int(cfg.get("claude_cli_minutes") or 10)) * 60
+    with _claude_cli["lock"]:
+        now = time.time()
+        if _claude_cli["data"] and not force and now - _claude_cli["at"] < every:
+            return _claude_cli["data"]
+        if force and _claude_cli["data"] and now - _claude_cli["at"] < 120:
+            return _claude_cli["data"]
+        data = claude_query_via_cli(cfg)
+        data["note"] = "经 Claude Code 查询"
+        _claude_cli["at"], _claude_cli["data"] = time.time(), data
+        return data
+
+
+def renew_claude_login():
+    """点「自动续期」时调用：让 Claude Code 自己发一条最短请求（它会顺便续期令牌），同时拿到额度。返回 (成功?, 说明)。"""
+    try:
+        claude_cli_cached(load_config(), force=True)
         return True, ""
-    tail = (err or out).strip().splitlines()
-    detail = ("（%s）" % tail[-1][:80]) if tail else ""
-    if not o:
-        return False, "续期失败，Claude Code 已退出登录" + detail
-    return False, "续期失败，需要重新登录 Claude Code" + detail
+    except ProviderError as e:
+        return False, "续期失败：" + e.msg
+
+
+class _ClaudeTokenRejected(Exception):
+    pass
 
 
 def fetch_claude(cfg):
+    fresh = _claude_cli["data"] and time.time() - _claude_cli["at"] < max(3, int(cfg.get("claude_cli_minutes") or 10)) * 60
     o = load_claude_credentials()
-    if not o:
-        raise ProviderError(claude_cred_problem(), action="login_claude")
-    if claude_expired(o):
+    if o and claude_expired(o):
         o = load_claude_credentials(force=True) or o
-        if claude_expired(o):
-            raise ProviderError("登录令牌已过期（Claude Code 只在使用时才续期）", transient=True, action="renew_claude")
+    if o and not claude_expired(o):
+        try:
+            return fetch_claude_api(cfg, o)
+        except _ClaudeTokenRejected:
+            pass  # 文件里的令牌已经作废（可能 Claude Code 换了存储方式）：改由 Claude Code 自己查
+    if fresh:
+        return _claude_cli["data"]
+    if not cfg.get("claude_auto_renew"):
+        raise ProviderError("登录令牌已过期（Claude Code 只在使用时才续期）" if o else claude_cred_problem(),
+                            transient=True, action="renew_claude")
+    # 读不到可用的令牌：新版 Claude Code 可能把登录信息加密保存了，交给 Claude Code 自己查
+    return claude_cli_cached(cfg)
+
+
+def fetch_claude_api(cfg, o):
     headers = {
         "Authorization": "Bearer " + o["accessToken"],
         "anthropic-beta": "oauth-2025-04-20",
@@ -475,7 +582,7 @@ def fetch_claude(cfg):
         raise ProviderError("查询太频繁，稍后自动重试", retry_after=retry_after_seconds(hdr), transient=True)
     if st == 401:
         _claude_keychain["cred"] = None
-        raise ProviderError("令牌无效：需要重新登录 Claude Code", transient=True, action="login_claude")
+        raise _ClaudeTokenRejected()
     if st == 403:
         if "user:profile" in json.dumps(data, ensure_ascii=False):
             raise ProviderError("当前令牌没有查额度的权限（setup-token 不行），请用 claude /login 登录")
@@ -2180,13 +2287,13 @@ class Widget:
             action = res.get("action")
             if action in ("renew_claude", "google_login", "login_claude"):
                 y += S(2)
-                busy = (self.renewing and "正在让 Claude Code 续期…（约 10–30 秒）") if action == "renew_claude" else \
+                busy = (self.renewing and "正在让 Claude Code 查询…（约 5–30 秒）") if action == "renew_claude" else \
                        (self._claude_login_waiting() and "已打开 Claude Code：在弹出的窗口里登录，完成后自动更新") \
                        if action == "login_claude" else (self.signing_in and "请在打开的浏览器里登录 Google…")
                 if busy:
                     c.create_text(label_x, y + S(8), text=busy, anchor="w", font=self.f_small, fill=T["text"])
                 else:
-                    link = {"renew_claude": "点此自动续期 ›", "login_claude": "点此打开 Claude Code 登录 ›"}.get(
+                    link = {"renew_claude": "点此让 Claude Code 查一次 ›", "login_claude": "点此打开 Claude Code 登录 ›"}.get(
                         action, "登录 Google 后不用开 Antigravity 也能看 ›")
                     lw = self.f_small.measure(link)
                     bx1, by1, bx2, by2 = label_x - S(6), y - S(2), label_x + lw + S(6), y + S(18)
@@ -2437,7 +2544,7 @@ class Widget:
         if res.get("error"):
             lines.append(res["error"])
         if res.get("action") == "renew_claude":
-            lines.append("→ 点击图标：自动续期")
+            lines.append("→ 点击图标：让 Claude Code 查一次")
         elif res.get("action") == "google_login":
             lines.append("→ 点击图标：登录 Google")
         elif res.get("action") == "login_claude":
@@ -2485,6 +2592,8 @@ class Widget:
         keys = {k for k, v in self.cfg["providers"].items() if v}
         if not keys:
             return
+        if force and time.time() - _claude_cli["at"] > 120:
+            _claude_cli["at"] = 0.0  # 手动刷新：代查结果超过 2 分钟就重新查
         self.busy = True
         self.render()
 
@@ -2729,7 +2838,7 @@ class Widget:
         else:
             m.add_command(label="Antigravity：登录 Google（之后不用开 Antigravity）", command=self.google_login)
         v_renew = tk.BooleanVar(value=bool(self.cfg.get("claude_auto_renew")))
-        m.add_checkbutton(label="Claude 令牌过期时自动续期（每次用掉极少量额度）", variable=v_renew,
+        m.add_checkbutton(label="读不到 Claude 令牌时让 Claude Code 代查（每次用掉极少量额度）", variable=v_renew,
                           command=lambda: self._set("claude_auto_renew", v_renew.get()))
         v_auto = tk.BooleanVar(value=autostart_enabled())
         m.add_checkbutton(label="开机自动启动", variable=v_auto, command=lambda: self._toggle_autostart(v_auto.get()))
@@ -2839,8 +2948,12 @@ def main():
             print("系统: %s  Python: %s" % (sys.platform, sys.version.split()[0]))
             print("claude 命令: %s" % (find_claude_cli() or "未找到"))
             co = load_claude_credentials()
-            print("Claude 登录: %s" % (("有令牌，%s" % ("已过期" if claude_expired(co) else "未过期")) if co
-                                       else claude_cred_problem()))
+            print("Claude 登录文件: %s" % (("有令牌，%s" % ("已过期" if claude_expired(co) else "未过期")) if co
+                                         else claude_cred_problem()))
+            exe = find_claude_cli()
+            if exe:
+                stt = claude_auth_status(exe) or {}
+                print("Claude Code 自己的登录状态: loggedIn=%s authMethod=%s" % (stt.get("loggedIn"), stt.get("authMethod")))
             cid, secs = ag_discover_client(load_config())
             print("Antigravity 登录配置: %s" % ("找到 %d 个候选" % len(secs) if secs else "未找到"))
             try:

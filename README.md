@@ -41,7 +41,7 @@
 
 | 工具 | 只需要 | 之后 |
 |---|---|---|
-| Claude | 在这台电脑上用 Pro/Max 订阅账号登录过 **Claude Code**（`claude` → `/login`） | 不用开 Claude Code。登录令牌过期时，小组件会自动让 Claude Code 在后台续期（见常见问题） |
+| Claude | 在这台电脑上用 Pro/Max 订阅账号登录过 **Claude Code**（`claude` → `/login`） | 不用开 Claude Code。读不到可用的登录令牌时，小组件会让 Claude Code 在后台代查（见常见问题） |
 | Codex | 用 **ChatGPT 账号** 登录过 Codex（`codex login`） | 不用开 Codex |
 | Antigravity | 点小组件里的 **「登录 Google 后不用开 Antigravity 也能看」**（或右键 → Antigravity：登录 Google），在浏览器里登录你 Antigravity 用的那个 Google 账号 | 不用开 Antigravity |
 
@@ -49,7 +49,7 @@
 
 | 工具 | 读取 | 查询 |
 |---|---|---|
-| Claude | `~/.claude/.credentials.json`（macOS 为钥匙串 `Claude Code-credentials`） | Anthropic 额度接口（api.anthropic.com） |
+| Claude | `~/.claude/.credentials.json`（macOS 为钥匙串 `Claude Code-credentials`）；读不到时由 Claude Code 代查 | Anthropic 额度接口（api.anthropic.com）；代查时读 Claude Code 输出的额度信息 |
 | Codex | `~/.codex/auth.json`；查不到时退回读 `~/.codex/sessions` 里最近的会话记录（显示「本地记录 HH:MM」） | ChatGPT 额度接口（chatgpt.com） |
 | Antigravity | 登录 Google 后保存的 `~/.ai_quota_widget_google.json`（登录客户端配置从本机安装的 Antigravity 里读取） | Google 的 Cloud Code 额度接口（googleapis.com）。没登录 Google 时，退而询问正在运行的 Antigravity（只有旧版 Antigravity 支持） |
 
@@ -58,7 +58,7 @@
 
 ## 五、右键菜单
 
-立即刷新 · 窗口置顶 · 精简模式（只看 5 小时等主要额度）· 极简模式（只看图标和圆环）· 浅色主题 · 不透明度 · 自动刷新间隔（默认 2 分钟）· 显示哪些工具 · Antigravity 登录/退出 Google · Claude 令牌过期时自动续期 · 开机自动启动 · 重置位置 · 退出
+立即刷新 · 窗口置顶 · 精简模式（只看 5 小时等主要额度）· 极简模式（只看图标和圆环）· 浅色主题 · 不透明度 · 自动刷新间隔（默认 2 分钟）· 显示哪些工具 · Antigravity 登录/退出 Google · 读不到 Claude 令牌时让 Claude Code 代查 · 开机自动启动 · 重置位置 · 退出
 
 其他操作：按住拖动可移动；双击可立即刷新；右上角 ↻ 刷新、× 退出。
 
@@ -78,14 +78,11 @@
 
 ## 七、常见问题
 
-**Claude「登录令牌已过期」/「正在续期」**：Claude Code 的登录令牌几个小时就过期，而它只在被使用时才续期。小组件默认会在过期时让 Claude Code 在后台发一条最短的请求（Haiku 模型、不加载 MCP 和 hooks、不保存会话），Claude Code 借此按它自己的方式续期，约 10–30 秒后就显示额度。每次会用掉**极少量** Claude 额度。不想要的话：右键取消勾选「Claude 令牌过期时自动续期」，之后可以手动点「点此自动续期」。
-如果提示「续期失败」，在终端运行 `claude`，输入 `/login` 重新登录一次即可。
-
-**Antigravity 登录 Google 失败**：先确认本机装的是最新版 Antigravity（小组件从它的安装文件里读取登录配置）；在国内需要代理才能打开 Google 登录页和接口。
+**Claude 显示「经 Claude Code 查询」**：小组件优先直接读 Claude Code 的登录令牌，免费查额度。读不到可用的令牌时，就改为让 Claude Code 在后台发一条最短的请求，读取它返回的额度信息。读不到的情况包括：令牌过期了，或者新版 Claude Code 把登录信息加密保存了，文件里不再有明文令牌。这条请求用 Haiku 模型，提示词极短，不带工具、MCP 和 hooks，也不保存会话，每次约 1–2 千个 token。默认每 10 分钟最多查一次，手动刷新时会立即查。间隔可以在配置文件里用 `claude_cli_minutes` 修改。不想要的话：右键取消勾选「读不到 Claude 令牌时让 Claude Code 代查」，之后需要时手动点「点此让 Claude Code 查一次」。
 
 **macOS 弹出「python 想要访问钥匙串」**：这是在读取 Claude Code 的登录信息，点 **始终允许**。
 
-**Claude 显示「已退出登录」或「没找到登录文件」**：小组件读的是 Claude Code 的登录信息（`~/.claude/.credentials.json`）。Claude Code 退出登录，或者令牌续期失败被清掉后，就读不到了。点击 Claude 图标（普通模式下点「点此打开 Claude Code 登录」），会打开一个终端窗口运行 `claude`，按提示登录即可。如果没有自动进入登录，就输入 `/login`。登录完成后小组件会在十几秒内自动更新。查询失败时，显示的是上一次的数据，圆环和进度条会变成灰色，右上角有黄点。
+**Claude 显示「需要重新登录」**：说明 Claude Code 本身也没有登录。点击 Claude 图标（普通模式下点「点此打开 Claude Code 登录」），会打开一个终端窗口运行 `claude`，按提示登录即可。如果没有自动进入登录，就输入 `/login`。登录完成后小组件会在十几秒内自动更新。查询失败时，显示的是上一次的数据，圆环和进度条会变成灰色，右上角有黄点。
 
 **Claude 显示「查询太频繁」**：Anthropic 的额度接口有频率限制，小组件会自动等待后重试。把刷新间隔调成 5 分钟可以避免。
 
