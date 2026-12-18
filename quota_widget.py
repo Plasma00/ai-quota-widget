@@ -45,7 +45,7 @@ import webbrowser
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-VERSION = "1.4.0"
+VERSION = "1.4.1"
 CFG_VERSION = 3
 IS_WIN = sys.platform.startswith("win")
 IS_MAC = sys.platform == "darwin"
@@ -442,12 +442,21 @@ CLAUDE_CLI_WINDOWS = (
 
 def claude_auth_status(exe):
     """claude auth status --json：不联网、不花额度，只看 Claude Code 自己认为有没有登录。失败返回 None。"""
-    code, out, _ = run_cmd([exe, "auth", "status", "--json"], timeout=30, cwd=tempfile.gettempdir())
-    try:
-        d = json.loads(out[out.index("{"):]) if code == 0 and "{" in out else None
-    except ValueError:
-        d = None
+    code, out, err = run_cmd([exe, "auth", "status", "--json"], timeout=30, cwd=tempfile.gettempdir())
+    dbg("claude auth status exit=%s out=%r err=%r" % (code, _redact(out)[:300], err[-200:]))
+    d = None
+    if "{" in out:  # 没登录时它以退出码 1 结束，但照样输出 JSON
+        try:
+            d = json.loads(out[out.index("{"):out.rindex("}") + 1])
+        except ValueError:
+            d = None
     return d if isinstance(d, dict) else None
+
+
+def _redact(text):
+    """调试输出里隐去邮箱和组织名。"""
+    text = re.sub(r"[\w.+-]+@[\w-]+(\.[\w-]+)+", "<email>", text or "")
+    return re.sub(r'("(?:orgName|organizationName|email|accountUuid|orgId|organizationId)"\s*:\s*)"[^"]*"', r'\1"<hidden>"', text)
 
 
 def parse_claude_rate_event(info):
@@ -507,19 +516,22 @@ def claude_query_via_cli(cfg):
             info = o["rate_limit_info"]
         elif o.get("type") == "result":
             result = o
-    dbg("claude cli exit=%s info=%s result_err=%s err=%r" % (
-        code, json.dumps(info)[:400] if info else None, (result or {}).get("is_error"), err[-300:]))
+    rtext = str((result or {}).get("result") or "").strip()
+    dbg("claude cli exit=%s info=%s result_err=%s result=%r err=%r" % (
+        code, json.dumps(info)[:400] if info else None, (result or {}).get("is_error"), _redact(rtext)[:300], err[-300:]))
+    if not result and not info:
+        dbg("claude cli stdout tail=%r" % _redact(out)[-400:])
     rows = parse_claude_rate_event(info) if info else []
     if rows:
         plan = ""
         if st:
             plan = str(st.get("subscriptionType") or st.get("subscription") or "").capitalize()
         return {"plan": plan, "rows": rows}
-    low = " ".join([str((result or {}).get("result") or ""), err]).lower()
+    low = " ".join([rtext, err]).lower()
     if "/login" in low or "not logged in" in low or "invalid api key" in low or ("oauth" in low and "expired" in low):
         raise ProviderError("Claude Code 需要重新登录", action="login_claude")
-    tail = [x for x in (err or "").strip().splitlines() if x.strip()]
-    raise ProviderError("Claude Code 没返回额度信息" + (("（%s）" % tail[-1][:80]) if tail else ""), transient=True)
+    tail = [x for x in (rtext + "\n" + (err or "")).strip().splitlines() if x.strip()]
+    raise ProviderError("Claude Code 没返回额度信息" + (("：%s" % _redact(tail[0])[:120]) if tail else ""), transient=True)
 
 
 def claude_cli_cached(cfg, force=False):
@@ -2898,10 +2910,13 @@ def print_once():
         res = engine.fetch_one(key, fn) or {}
         print("== %s %s" % (name, res.get("plan") or ""))
         for r in res.get("rows") or []:
-            rem = "—" if r["remaining"] is None else "%5.1f%%" % r["remaining"]
+            v = 100.0 if r.get("resets_at") and r["resets_at"] <= now else r["remaining"]
+            rem = "—" if v is None else "%5.1f%%" % v
             reset = fmt_left(r["resets_at"] - now) if r.get("resets_at") else ""
             print("   %-18s 剩余 %s  %s" % (r["label"], rem, reset))
-        if res.get("note"):
+        if res.get("stale") and res.get("updated"):
+            print("   (上次数据 %s)" % datetime.fromtimestamp(res["updated"]).strftime("%m-%d %H:%M"))
+        elif res.get("note"):
             print("   (%s)" % res["note"])
         if res.get("error"):
             print("   ! %s" % res["error"])
@@ -2952,6 +2967,8 @@ def main():
                                          else claude_cred_problem()))
             exe = find_claude_cli()
             if exe:
+                vcode, vout, _ = run_cmd([exe, "--version"], timeout=30)
+                print("Claude Code 版本: %s" % (vout.strip() or "读不到（退出码 %s）" % vcode))
                 stt = claude_auth_status(exe) or {}
                 print("Claude Code 自己的登录状态: loggedIn=%s authMethod=%s" % (stt.get("loggedIn"), stt.get("authMethod")))
             cid, secs = ag_discover_client(load_config())
